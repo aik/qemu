@@ -28,6 +28,7 @@
 #include "system/kvm.h"
 #include "kvm/kvm_i386.h"
 #include "sev.h"
+#include "sev-tio-att.h"
 #include "system/system.h"
 #include "system/runstate.h"
 #include "trace.h"
@@ -2083,25 +2084,6 @@ static ssize_t read_full(const char *fn, uint8_t *buf, ssize_t len)
     return rb;
 }
 
-static ssize_t write_full(const char *fn, uint8_t *buf, ssize_t len)
-{
-    int fd;
-    ssize_t wb;
-
-    if (len <= 0) {
-        return 0;
-    }
-    fd = open(fn, O_WRONLY);
-    if (fd < 0) {
-        return 0;
-    }
-    wb = write(fd, buf, len);
-    close(fd);
-    trace_sev_write_file(fn, wb);
-
-    return wb;
-}
-
 struct tdisp_interface_id {
         __u32 function_id; /* TSM_TDISP_IID_xxxx */
         __u8 reserved[8];
@@ -2161,9 +2143,14 @@ static void tsm_helper(const char *helper, const char *param, const char *fn)
     }
 }
 
+/*
+ * Fill the blob table for the guest with the evidence of the device from the
+ * attestation interface of the host kernel: the chain, the measurements for
+ * the guest's nonce (the first bytes of the data, before the table is written
+ * over them) and the interface report.
+ */
 static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
-                                uint8_t *data, ssize_t data_len,
-                                const char *tsmhelper)
+                                uint8_t *data, ssize_t data_len)
 {
     char fn[128], dsm[64];
     struct tio_blob_table_entry {
@@ -2172,7 +2159,11 @@ static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
         uint32_t length;
     } QEMU_PACKED *t = (struct tio_blob_table_entry *) data;
     ssize_t off = sizeof(*t) * 4, len = data_len - off;
+    uint8_t nonce[SEV_TIO_ATT_NONCE_LEN] = {};
+    SevTioAtt *att;
     int n = 0;
+
+    memcpy(nonce, data, MIN(data_len, sizeof(nonce)));
 
     snprintf(fn, sizeof(fn) - 1,
              "/sys/bus/pci/devices/%04x:%02x:%02x.%01x/tsm/dsm",
@@ -2183,19 +2174,35 @@ static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
     }
     dsm[12] = 0; // Chop \n off
 
+    att = sev_tio_att_open(dsm);
+    if (!att) {
+        warn_report("No attestation object service for DSM %s", dsm);
+        return;
+    }
+
+#define TIO_BLOB(_guid, _call)                                              \
+    do {                                                                    \
+        ssize_t r = (_call);                                                \
+                                                                            \
+        if (r < 0) {                                                        \
+            warn_report("%s: %s failed: %s", dsm, #_call, strerror(-r));    \
+            r = 0;                                                          \
+        }                                                                   \
+        t[n].guid = (_guid);                                                \
+        t[n].offset = off;                                                  \
+        t[n].length = r;                                                    \
+        off += r;                                                           \
+        len -= r;                                                           \
+        ++n;                                                                \
+    } while (0)
+
     if (flags & KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_CERTS) {
         QemuUUID certuuid = { .data =
             UUID_LE(0x078ccb75, 0x2644, 0x49e8, 0xaf, 0xe7, 0x56, 0x86, 0xc5, 0xcf, 0x72, 0xf1)
         };
 
-        snprintf(fn, sizeof(fn) - 1, "/sys/bus/pci/devices/%s/tsm/certs", dsm);
-        t[n].guid = certuuid;
-        t[n].offset = off;
-        t[n].length = read_full(fn, data + off, len);
-        off += t[n].length;
-        len -= t[n].length;
-        ++n;
-        tsm_helper(tsmhelper, "--certificates", fn);
+        TIO_BLOB(certuuid,
+                 sev_tio_att_get_certificates(att, data + off, len));
     }
 
     if (flags & KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_MEAS) {
@@ -2203,14 +2210,8 @@ static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
             UUID_LE(0x5caa80c6, 0x12ef, 0x401a, 0xb3, 0x64, 0xec, 0x59, 0xa9, 0x3a, 0xbe, 0x3f)
         };
 
-        snprintf(fn, sizeof(fn) - 1, "/sys/bus/pci/devices/%s/tsm/meas", dsm);
-        t[n].guid = measuuid;
-        t[n].offset = off;
-        t[n].length = read_full(fn, data + off, len);
-        off += t[n].length;
-        len -= t[n].length;
-        ++n;
-        tsm_helper(tsmhelper, "--measurements", fn);
+        TIO_BLOB(measuuid,
+                 sev_tio_att_get_measurements(att, nonce, data + off, len));
     }
 
     if (flags & KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_REPORT) {
@@ -2218,18 +2219,14 @@ static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
             UUID_LE(0x70dc5b0e, 0x0cc0, 0x4cd5, 0x97, 0xbb, 0xff, 0x0b, 0xa2, 0x5b, 0xf3, 0x20)
         };
 
-        snprintf(fn, sizeof(fn) - 1,
-                 "/sys/bus/pci/devices/%04x:%02x:%02x.%01x/tsm/report",
-                 vdev->host.domain, vdev->host.bus, vdev->host.slot, vdev->host.function);
-        t[n].guid = repouuid;
-        t[n].offset = off;
-        t[n].length = read_full(fn, data + off, len);
-        ++n;
-        tsm_helper(tsmhelper, "--report", fn);
+        TIO_BLOB(repouuid, sev_tio_att_get_report(att, data + off, len));
     }
+#undef TIO_BLOB
 
     memset(&t[n], 0, sizeof(*t));
+    sev_tio_att_close(att);
 }
+
 static int sev_tio_read_status(VFIOPCIDevice *vdev, struct tsm_tdi_status *status,
                                const char *tsmhelper)
 {
@@ -2245,19 +2242,6 @@ static int sev_tio_read_status(VFIOPCIDevice *vdev, struct tsm_tdi_status *statu
     tsm_helper(tsmhelper, "--tdi", fn);
 
     return ret;
-}
-
-static void sev_tio_set_nonce(VFIOPCIDevice *vdev, uint8_t *data, ssize_t data_len)
-{
-    char fn[128];
-    uint8_t nonce[32] = {};
-
-    snprintf(fn, sizeof(fn) - 1,
-             "/sys/bus/pci/devices/%04x:%02x:%02x.%01x/physfn/tsm/meas_nonce",
-             vdev->host.domain, vdev->host.bus,
-             vdev->host.slot, vdev->host.function);
-    memcpy(nonce, data, MIN(data_len, sizeof(nonce)));
-    write_full(fn, nonce, sizeof(nonce));
 }
 
 static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_user_vmgexit *ex)
@@ -2326,7 +2310,6 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
         uint8_t msg_vmpck;
         uint8_t rsvd3[35];
     } QEMU_PACKED *rqh = req, *rsh = rsp;
-    bool get_info = (rqh->msg_type == TIO_MSG_TDI_INFO_REQ);
     bool sdte_msg = (rqh->msg_type == TIO_MSG_SDTE_WRITE_REQ);
 
 /* Use BE for what it is good for - binary dump of 8 bytes */
@@ -2341,10 +2324,6 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
     }
     printf("+++Q+++ (%u) %s %u\n", getpid(), __func__, __LINE__);
 
-    if (data && get_info && (ex->tio_req.flags & KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_MEAS)) {
-        sev_tio_set_nonce(vdev, data, data_len);
-    }
-
     if (sdte_msg) {
         if (ex->tio_req.flags & KVM_USER_VMGEXIT_TIO_REQ_FLAG_SDTE_VALIDATE) {
             tsmk->tsm_remap(pdev, ex->tio_req.gpa, &err);
@@ -2355,7 +2334,7 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
 
     /* Trigger the data collection now so TDI_INFO digests are fresh */
     if (ex->tio_req.data_npages) {
-        sev_tio_store_certs(vdev, ex->tio_req.flags, data, data_len, sev_common->tsm_helper);
+        sev_tio_store_certs(vdev, ex->tio_req.flags, data, data_len);
     }
 
     ret = tsmk->tsm_guest_request(pdev, req, 4096, rsp, 4096, &fw_err);

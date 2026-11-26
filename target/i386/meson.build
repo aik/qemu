@@ -21,7 +21,7 @@ i386_system_ss.add(files(
   'cpu-apic.c',
   'cpu-system.c',
 ))
-i386_system_ss.add(when: 'CONFIG_SEV', if_true: files('sev.c'),
+i386_system_ss.add(when: 'CONFIG_SEV', if_true: files('sev.c', 'sev-tio-att.c'),
                                        if_false: files('sev-system-stub.c'))
 
 i386_user_ss = ss.source_set()
