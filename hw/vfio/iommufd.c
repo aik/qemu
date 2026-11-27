@@ -824,7 +824,18 @@ out_single:
     return ret;
 }
 
-static int iommufd_tsm_bind(VFIODevice *vbasedev, int kvmfd, Error **errp)
+static const uint32_t tsm_state_to_tdisp[] = {
+    [PCIE_TSM_STATE_UNLOCKED] = IOMMU_VDEVICE_TDISP_STATE_UNLOCKED,
+    [PCIE_TSM_STATE_LOCKED] = IOMMU_VDEVICE_TDISP_STATE_LOCKED,
+    [PCIE_TSM_STATE_RUN] = IOMMU_VDEVICE_TDISP_STATE_RUN,
+};
+
+/*
+ * The vDEVICE is created on the first move out of UNLOCKED and destroyed when
+ * the TDI is unlocked. The host kernel takes the VM context (KVM) from the VFIO
+ * device so no KVM file descriptor is passed here.
+ */
+static int iommufd_tsm_set_state(VFIODevice *vbasedev, int state, Error **errp)
 {
     HostIOMMUDeviceIOMMUFD *idev = HOST_IOMMU_DEVICE_IOMMUFD(vbasedev->hiod);
     VFIOPCIDevice *vfio_pci_dev = (VFIOPCIDevice *)
@@ -832,18 +843,25 @@ static int iommufd_tsm_bind(VFIODevice *vbasedev, int kvmfd, Error **errp)
     IOMMUFDBackend *iommufd = vbasedev->iommufd;
     int ret;
 
-    if (!iommufd->vdevice && !idev->tdi_bound) {
+    if (state >= ARRAY_SIZE(tsm_state_to_tdisp)) {
+        return -EINVAL;
+    }
+
+    if (!iommufd->vdevice) {
+        if (state == PCIE_TSM_STATE_UNLOCKED) {
+            return 0;
+        }
         iommufd->vdevice = iommufd_backend_alloc_vdev(idev, iommufd->viommu,
                                                       pci_get_bdf(&vfio_pci_dev->pdev));
         if (!iommufd->vdevice) {
             error_setg(errp, "failed to allocate a vdevice");
-            return -1;
+            return -EINVAL;
         }
     }
 
-    ret = iommufd_backend_tsm_bind(idev->iommufd->vdevice, kvmfd);
+    ret = iommufd_backend_tsm_set_state(iommufd->vdevice, tsm_state_to_tdisp[state]);
 
-    if (iommufd->vdevice && kvmfd == -1) {
+    if (state == PCIE_TSM_STATE_UNLOCKED) {
         iommufd_backend_free_id(iommufd, iommufd->vdevice->vdev_id);
         g_free(iommufd->vdevice);
         iommufd->vdevice = NULL;
@@ -852,20 +870,37 @@ static int iommufd_tsm_bind(VFIODevice *vbasedev, int kvmfd, Error **errp)
     return ret;
 }
 
+static int iommufd_tsm_attestation_fd(VFIODevice *vbasedev, Error **errp)
+{
+    IOMMUFDBackend *iommufd = vbasedev->iommufd;
+    int fd;
+
+    if (!iommufd->vdevice) {
+        error_setg(errp, "no vdevice to get the attestation endpoint from");
+        return -ENODEV;
+    }
+
+    fd = iommufd_backend_tsm_attestation_fd(iommufd->vdevice);
+    if (fd < 0) {
+        error_setg_errno(errp, -fd, "failed to get the attestation endpoint");
+    }
+
+    return fd;
+}
+
 static int iommufd_tsm_guest_request(VFIODevice *vbasedev,
                                      void *req, size_t reqlen,
                                      void *rsp, size_t rsplen,
                                      int *fw_err)
 {
-    HostIOMMUDeviceIOMMUFD *idev = HOST_IOMMU_DEVICE_IOMMUFD(vbasedev->hiod);
+    IOMMUFDBackend *iommufd = vbasedev->iommufd;
+    uint64_t err = 0;
     int ret = 0;
 
-    if (idev->iommufd->vdevice) {
-        ret = iommufd_backend_tsm_guest_request(idev->iommufd->vdevice,
-                                                req, reqlen, rsp, rsplen,
-                                                fw_err);
-    } else {
-        printf("+++Q+++ (%u) %s %u: iommufd_backend_free_id'ed\n", getpid(), __func__, __LINE__);
+    if (iommufd->vdevice) {
+        ret = iommufd_backend_tsm_guest_request(iommufd->vdevice,
+                                                req, reqlen, rsp, rsplen, &err);
+        *fw_err = err;
     }
 
     return ret;
@@ -898,7 +933,8 @@ static void vfio_iommu_iommufd_class_init(ObjectClass *klass, void *data)
     vioc->pci_hot_reset = iommufd_cdev_pci_hot_reset;
     vioc->set_dirty_page_tracking = iommufd_set_dirty_page_tracking;
     vioc->query_dirty_bitmap = iommufd_query_dirty_bitmap;
-    vioc->tsm_bind = iommufd_tsm_bind;
+    vioc->tsm_set_state = iommufd_tsm_set_state;
+    vioc->tsm_attestation_fd = iommufd_tsm_attestation_fd;
     vioc->tsm_guest_request = iommufd_tsm_guest_request;
     vioc->tsm_remap = iommufd_tsm_remap;
 };

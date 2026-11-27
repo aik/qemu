@@ -369,10 +369,20 @@ typedef struct PCIETSMIfClass PCIETSMIfClass;
 
 DECLARE_CLASS_CHECKERS(PCIETSMIfClass, PCIE_TSM_DEVICE, INTERFACE_PCIE_TSM_DEVICE)
 
+/* TDISP states a TSM device can be asked to move to */
+typedef enum PCIETSMState {
+    PCIE_TSM_STATE_UNLOCKED = 0,
+    PCIE_TSM_STATE_LOCKED,
+    PCIE_TSM_STATE_RUN,
+} PCIETSMState;
+
 struct PCIETSMIfClass {
     InterfaceClass parent;
 
-    int (*tsm_bind)(PCIDevice *pdev, int kvmfd, Error **errp);
+    /* Moves the TDI to @state, creating/destroying the host TSM object as needed */
+    int (*tsm_set_state)(PCIDevice *pdev, PCIETSMState state, Error **errp);
+    /* Returns a new FD of the host attestation object service or -errno */
+    int (*tsm_attestation_fd)(PCIDevice *pdev, Error **errp);
     int (*tsm_guest_request)(PCIDevice *vdev, void *req, size_t reqlen,
                              void *rsp, size_t rsplen, int *fw_err);
     int (*tsm_remap)(PCIDevice *pdev, uint64_t addr, Error **errp);

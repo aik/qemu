@@ -40,6 +40,7 @@
 #include "confidential-guest.h"
 #include "hw/i386/pc.h"
 #include "hw/vfio/pci.h"
+#include "system/iommufd.h"
 #include "exec/address-spaces.h"
 #include "qemu/queue.h"
 
@@ -2149,10 +2150,11 @@ static void tsm_helper(const char *helper, const char *param, const char *fn)
  * the guest's nonce (the first bytes of the data, before the table is written
  * over them) and the interface report.
  */
-static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
+static void sev_tio_store_certs(VFIOPCIDevice *vdev, PCIETSMIfClass *tsmk, uint8_t flags,
                                 uint8_t *data, ssize_t data_len)
 {
-    char fn[128], dsm[64];
+    Error *err = NULL;
+    int attfd;
     struct tio_blob_table_entry {
         QemuUUID guid;
         uint32_t offset;
@@ -2165,27 +2167,19 @@ static void sev_tio_store_certs(VFIOPCIDevice *vdev, uint8_t flags,
 
     memcpy(nonce, data, MIN(data_len, sizeof(nonce)));
 
-    snprintf(fn, sizeof(fn) - 1,
-             "/sys/bus/pci/devices/%04x:%02x:%02x.%01x/tsm/dsm",
-             vdev->host.domain, vdev->host.bus, vdev->host.slot, vdev->host.function);
-    if (read_full(fn, (uint8_t *) dsm, sizeof(dsm)) <= 0) {
-        warn_report("No DSM in %s", fn);
+    attfd = tsmk->tsm_attestation_fd(PCI_DEVICE(vdev), &err);
+    if (attfd < 0) {
+        warn_report_err(err);
         return;
     }
-    dsm[12] = 0; // Chop \n off
-
-    att = sev_tio_att_open(dsm);
-    if (!att) {
-        warn_report("No attestation object service for DSM %s", dsm);
-        return;
-    }
+    att = sev_tio_att_open_fd(attfd);
 
 #define TIO_BLOB(_guid, _call)                                              \
     do {                                                                    \
         ssize_t r = (_call);                                                \
                                                                             \
         if (r < 0) {                                                        \
-            warn_report("%s: %s failed: %s", dsm, #_call, strerror(-r));    \
+            warn_report("%s failed: %s", #_call, strerror(-r));             \
             r = 0;                                                          \
         }                                                                   \
         t[n].guid = (_guid);                                                \
@@ -2334,7 +2328,7 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
 
     /* Trigger the data collection now so TDI_INFO digests are fresh */
     if (ex->tio_req.data_npages) {
-        sev_tio_store_certs(vdev, ex->tio_req.flags, data, data_len);
+        sev_tio_store_certs(vdev, tsmk, ex->tio_req.flags, data, data_len);
     }
 
     ret = tsmk->tsm_guest_request(pdev, req, 4096, rsp, 4096, &fw_err);
@@ -2379,11 +2373,9 @@ static int kvm_handle_vmgexit_tio_op(SevCommonState *sev_common, struct kvm_user
     PCIDevice *pdev = NULL;
     PCIETSMIfClass *tsmk;
     Object *tsmko;
-    int ret = 0, bind_fd = 0;
+    int ret = 0;
     int fw_err = 0;
     Error *err = NULL;
-    MachineState *ms = MACHINE(qdev_get_machine());
-    KVMState *kvm_state = KVM_STATE(ms->accelerator);
     uint8_t dom = ex->tio_op.guest_rid >> 16;
     uint8_t bus = PCI_BUS_NUM(ex->tio_op.guest_rid);
     uint8_t slot = PCI_SLOT(ex->tio_op.guest_rid);
@@ -2408,14 +2400,10 @@ static int kvm_handle_vmgexit_tio_op(SevCommonState *sev_common, struct kvm_user
 
     if (ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND ||
         ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_UNBIND) {
+        PCIETSMState state = ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND ?
+                             PCIE_TSM_STATE_LOCKED : PCIE_TSM_STATE_UNLOCKED;
 
-        if (ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND) {
-            bind_fd = kvm_vmfd(kvm_state);
-        } else if (ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_UNBIND) {
-            bind_fd = -1;
-        }
-
-        ret = tsmk->tsm_bind(pdev, bind_fd, &err);
+        ret = tsmk->tsm_set_state(pdev, state, &err);
         if (ret) {
             if (err) {
                 error_report_err(err);
@@ -2426,22 +2414,44 @@ static int kvm_handle_vmgexit_tio_op(SevCommonState *sev_common, struct kvm_user
         if (ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND) {
             struct tsm_tdi_status status = {};
 
-            ret = sev_tio_read_status(VFIO_PCI(pdev), &status, sev_common->tsm_helper);
-            if (ret > 0) {
-                ex->tio_op.fw_tdi_id = status.tdi_id;
-                ret = 0;
+            VFIOPCIDevice *vfio_dev = VFIO_PCI(pdev);
+            IOMMUFDBackend *iommufd = vfio_dev->vbasedev.iommufd;
+
+            /* Always publish an id; stale kvm_run bytes must not reach RCX. */
+            ex->tio_op.fw_tdi_id = 0;
+            if (iommufd && iommufd->vdevice) {
+                /*
+                 * The PSP assigns a new TDI ID on every bind and rejects
+                 * guest requests with any other, the host kernel returned
+                 * it with the new TDISP state.
+                 */
+                ex->tio_op.fw_tdi_id = iommufd->vdevice->tdi_id;
+            } else {
+                ret = sev_tio_read_status(vfio_dev, &status,
+                                          sev_common->tsm_helper);
+                if (ret > 0) {
+                    ex->tio_op.fw_tdi_id = status.tdi_id;
+                    ret = 0;
+                }
             }
         }
         trace_sev_tio_op(dom, bus, slot, func,
-                         ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND ? "BIND" : "UNBIND",
-                         bind_fd, ret, fw_err, ex->tio_op.fw_tdi_id);
+                         state == PCIE_TSM_STATE_LOCKED ? "BIND" : "UNBIND",
+                         0, ret, fw_err, ex->tio_op.fw_tdi_id);
     } else /* RUN or STOP */ {
-        uint8_t runstate = ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_RUN;
+        bool run = ex->tio_op.op == KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_RUN;
 
-        ret = tsmk->tsm_guest_request(pdev, &runstate, sizeof(runstate), NULL, 0, &fw_err);
+        ret = tsmk->tsm_set_state(pdev, run ? PCIE_TSM_STATE_RUN : PCIE_TSM_STATE_UNLOCKED,
+                                  &err);
+        if (ret) {
+            if (err) {
+                error_report_err(err);
+            }
+            fw_err = ret;
+        }
 
         trace_sev_tio_op(dom, bus, slot, func,
-                         runstate ? "RUN" : "STOP", 0, ret, fw_err, 0);
+                         run ? "RUN" : "STOP", 0, ret, fw_err, 0);
         printf("+++Q+++ (%u) %s %u: OP=%d ret=%d fw_err=%d\n", getpid(), __func__, __LINE__,
                 ex->tio_op.op, ret, fw_err);
 

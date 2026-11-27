@@ -3,14 +3,14 @@
  *
  * A small self-contained client of the CTLV "ctlv-attestation-spdm" family
  * (Documentation/userspace-api/ctlv.rst and Documentation/ctlv/specs/ in the
- * Linux kernel). It talks to the VMM object service endpoint which the host
- * kernel registers for the DSM, /dev/attestation/attestationN.
+ * Linux kernel). It talks to the object service endpoint of a vDEVICE which
+ * the host kernel gives out as a file descriptor, see
+ * IOMMU_VDEVICE_OP_GET_ATTESTATION_FD.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
-#include <dirent.h>
 #include <sys/ioctl.h>
 #include "sev-tio-att.h"
 
@@ -51,11 +51,9 @@ struct ctlv_op_exec {
 #define CTLV_T_BLOB_LENGTH      CTLV_TYPE(CTLV_FAMILY_ROOT, 0x00010000, 5)
 
 /* include/uapi/ctlv/ctlv_attestation_gen.h, ctlv_attestation_spdm_gen.h */
-#define ATT_OP_DEVICE_GET       CTLV_OP(CTLV_FAMILY_ATTESTATION, 1)
 #define SPDM_OP_SPDM_GET        CTLV_OP(CTLV_FAMILY_ATTESTATION_SPDM, 2)
 
 #define SPDM_T(rec, fld)        CTLV_TYPE(CTLV_FAMILY_ATTESTATION_SPDM, rec, fld)
-#define T_DEVICE_INFO_ROLE              SPDM_T(0x00010000, 3)
 #define T_SPDM_STATE_DEVICE_GENERATION  SPDM_T(0x00020000, 1)
 #define T_SPDM_STATE_SELECTED_SLOT      SPDM_T(0x00020000, 3)
 #define T_SPDM_GET_OBJECT               SPDM_T(0x80020000, 2)
@@ -66,7 +64,6 @@ struct ctlv_op_exec {
 #define T_SPDM_GET_OBJECT_RESULT_LENGTH SPDM_T(0xc0022000, 3)
 
 /* device-info role: 2 is the VMM object service */
-#define SPDM_ROLE_OBJECT_SERVICE        2
 
 /* Object IDs: 0..7 certificate slots, 9 measurements, 10 report */
 #define OBJ_MEASUREMENTS        9
@@ -263,60 +260,11 @@ ssize_t sev_tio_att_get_certificates(SevTioAtt *att, uint8_t *buf, size_t len)
     return att_get_object(att, UINT32_MAX, NULL, buf, len);
 }
 
-static bool att_is_object_service(int fd)
+SevTioAtt *sev_tio_att_open_fd(int fd)
 {
-    SevTioAtt att = { .fd = fd };
-    CtlvBuf b;
-    struct ctlv_hdr *rep;
-    uint64_t role;
-    bool ret = false;
+    SevTioAtt *att = g_new0(SevTioAtt, 1);
 
-    req_root(&b);
-    if (att_exec(&att, ATT_OP_DEVICE_GET, &b, &rep)) {
-        return false;
-    }
-    if (find_u64(rep, T_DEVICE_INFO_ROLE, &role) &&
-        role == SPDM_ROLE_OBJECT_SERVICE) {
-        ret = true;
-    }
-    g_free(rep);
-    return ret;
-}
-
-SevTioAtt *sev_tio_att_open(const char *dsm_bdf)
-{
-    g_autofree char *dir = g_strdup_printf("/sys/bus/pci/devices/%s/attestation",
-                                           dsm_bdf);
-    struct dirent *de;
-    DIR *d = opendir(dir);
-    SevTioAtt *att = NULL;
-
-    if (!d) {
-        return NULL;
-    }
-
-    /* The endpoints of the device are its children: host and object service */
-    while (!att && (de = readdir(d))) {
-        g_autofree char *node = NULL;
-        int fd;
-
-        if (strncmp(de->d_name, "attestation", strlen("attestation"))) {
-            continue;
-        }
-        node = g_strdup_printf("/dev/attestation/%s", de->d_name);
-        fd = open(node, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            continue;
-        }
-        if (!att_is_object_service(fd)) {
-            close(fd);
-            continue;
-        }
-        att = g_new0(SevTioAtt, 1);
-        att->fd = fd;
-    }
-    closedir(d);
-
+    att->fd = fd;
     return att;
 }
 

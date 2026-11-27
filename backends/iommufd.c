@@ -396,7 +396,7 @@ struct IOMMUFDVdev *iommufd_backend_alloc_vdev(HostIOMMUDeviceIOMMUFD *idev,
                                                uint64_t virt_id)
 {
     int ret, fd = viommu->iommufd->fd;
-    struct IOMMUFDVdev *vdev = g_malloc(sizeof(*vdev));
+    struct IOMMUFDVdev *vdev = g_malloc0(sizeof(*vdev));
     struct iommu_vdevice_alloc alloc_vdev = {
         .size = sizeof(alloc_vdev),
         .viommu_id = viommu->viommu_id,
@@ -422,72 +422,96 @@ struct IOMMUFDVdev *iommufd_backend_alloc_vdev(HostIOMMUDeviceIOMMUFD *idev,
     return vdev;
 }
 
-int iommufd_backend_tsm_bind(struct IOMMUFDVdev *vdev, int kvmfd)
+static int iommufd_vdev_op(IOMMUFDVdev *vdev, uint32_t op,
+                           void *req, uint32_t req_len,
+                           void *resp, uint32_t *resp_len)
 {
-    IOMMUFDViommu *viommu = vdev->viommu;
-    HostIOMMUDeviceIOMMUFD *idev = vdev->idev;
-    int ret, fd = viommu->iommufd->fd;
-    struct iommu_vdevice_tsm_bind b = {
-        .size = sizeof(b),
-        .viommu_id = viommu->viommu_id,
-        .dev_id = idev->devid,
-        .vdevice_id = viommu->iommufd->vdevice->vdev_id,
-        .kvmfd = kvmfd,
+    int fd = vdev->viommu->iommufd->fd;
+    struct iommu_vdevice_op o = {
+        .size = sizeof(o),
+        .vdevice_id = vdev->vdev_id,
+        .op = op,
+        .req_len = req_len,
+        .resp_len = resp_len ? *resp_len : 0,
+        .req_uptr = (uintptr_t)req,
+        .resp_uptr = (uintptr_t)resp,
     };
+    int ret = ioctl(fd, IOMMU_VDEVICE_OP, &o);
 
-    ret = ioctl(fd, IOMMU_VDEVICE_TSM_BIND, &b);
     if (ret < 0) {
-        error_report("vfio: failed to bind TEE IO dev %X to CoCo VM: %d=%s",
-                     viommu->iommufd->vdevice->vdev_id, errno, strerror(errno));
-        return ret;
+        return -errno;
     }
-    idev->tdi_bound = kvmfd >= 0;
-    trace_iommufd_tsm_bind(fd, b.vdevice_id, b.kvmfd);
+    if (resp_len) {
+        *resp_len = o.resp_len;
+    }
+    return 0;
+}
 
+int iommufd_backend_tsm_set_state(IOMMUFDVdev *vdev, uint32_t state)
+{
+    struct iommu_vdevice_op_set_tdisp_state s = { .target_state = state };
+    struct iommu_vdevice_op_set_tdisp_state_resp r = {};
+    uint32_t rlen = sizeof(r);
+    int ret = iommufd_vdev_op(vdev, IOMMU_VDEVICE_OP_SET_TDISP_STATE,
+                              &s, sizeof(s), &r, &rlen);
+
+    if (!ret && rlen >= sizeof(r) &&
+        state != IOMMU_VDEVICE_TDISP_STATE_UNLOCKED) {
+        vdev->tdi_id = r.tdi_id;
+    }
+
+    trace_iommufd_tsm_set_state(vdev->viommu->iommufd->fd, vdev->vdev_id,
+                                state, ret);
+    if (ret) {
+        error_report("vfio: failed to set TDISP state %u of TEE IO dev %x: %s",
+                     state, vdev->vdev_id, strerror(-ret));
+    }
     return ret;
 }
 
-int iommufd_backend_tsm_guest_request(struct IOMMUFDVdev *vdev,
+int iommufd_backend_tsm_attestation_fd(IOMMUFDVdev *vdev)
+{
+    struct iommu_vdevice_attestation_fd a = { .fd = -1 };
+    uint32_t len = sizeof(a);
+    int ret = iommufd_vdev_op(vdev, IOMMU_VDEVICE_OP_GET_ATTESTATION_FD,
+                              NULL, 0, &a, &len);
+
+    trace_iommufd_tsm_attestation_fd(vdev->viommu->iommufd->fd, vdev->vdev_id,
+                                     ret ? ret : a.fd);
+    return ret ? ret : a.fd;
+}
+
+/* The response of the op is struct iommu_vdevice_guest_response + the data */
+int iommufd_backend_tsm_guest_request(IOMMUFDVdev *vdev,
                                       void *req, size_t reqlen,
                                       void *rsp, size_t rsplen,
-                                      int *fw_err)
+                                      uint64_t *fw_err)
 {
-    IOMMUFDViommu *viommu = vdev->viommu;
-    HostIOMMUDeviceIOMMUFD *idev = vdev->idev;
-    int ret, fd = viommu->iommufd->fd;
-    struct iommu_vdevice_tsm_guest_request gr = {
-        .size = sizeof(gr),
-        .viommu_id = viommu->viommu_id,
-        .dev_id = idev->devid,
-        .vdevice_id = viommu->iommufd->vdevice->vdev_id,
-        .req = req,
-        .rsp = rsp,
-        .req_len = reqlen,
-        .rsp_len = rsplen,
-        .scope = IOMMU_VDEVICE_TSM_SCOPE_REQ_INFO,
-    };
+    struct iommu_vdevice_guest_response *hdr;
+    uint32_t len = sizeof(*hdr) + rsplen;
+    int ret;
 
-    if (!vdev || !idev) {
+    if (!vdev) {
         return -ENODEV;
     }
 
-    if (!idev->tdi_bound) {
-        return 0;
-    }
+    hdr = g_malloc0(len);
+    ret = iommufd_vdev_op(vdev, IOMMU_VDEVICE_OP_GUEST_REQUEST,
+                          req, reqlen, hdr, &len);
 
-    if (rsplen == 0) {
-        gr.scope = IOMMU_VDEVICE_TSM_SCOPE_REQ_STATE_CHANGE;
+    /* The header is there even when the request failed */
+    *fw_err = hdr->fw_err;
+    if (!ret && len >= sizeof(*hdr)) {
+        memcpy(rsp, hdr + 1, MIN(rsplen, hdr->rsp_len));
     }
+    trace_iommufd_tsm_guest_request(vdev->viommu->iommufd->fd, vdev->vdev_id,
+                                    hdr->rsp_len, hdr->fw_err);
+    g_free(hdr);
 
-    ret = ioctl(fd, IOMMU_VDEVICE_TSM_GUEST_REQUEST, &gr);
-    *fw_err = gr.fw_err;
-    if (ret < 0) {
-        error_report("vfio: failed to TIO GR dev %X to CoCo VM: ret=%d %d=%s, fw_err=%x",
-                     viommu->iommufd->vdevice->vdev_id, ret, errno, strerror(errno), gr.fw_err);
-        return ret;
+    if (ret) {
+        error_report("vfio: failed to TIO GR dev %x to CoCo VM: %s, fw_err=%"PRIx64,
+                     vdev->vdev_id, strerror(-ret), *fw_err);
     }
-    trace_iommufd_tsm_guest_request(fd, gr.vdevice_id, gr.scope, gr.fw_err);
-
     return ret;
 }
 

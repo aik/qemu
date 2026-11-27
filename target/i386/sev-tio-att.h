@@ -11,11 +11,10 @@
 typedef struct SevTioAtt SevTioAtt;
 
 /*
- * Find the VMM object service attestation endpoint of a DSM (a device
- * BDF in sysfs notation, such as 0000:c1:00.0) and open it.
- * Returns NULL if the DSM has no such endpoint.
+ * Wrap the object service endpoint file descriptor @fd, the object takes the
+ * ownership of the descriptor and closes it in sev_tio_att_close().
  */
-SevTioAtt *sev_tio_att_open(const char *dsm_bdf);
+SevTioAtt *sev_tio_att_open_fd(int fd);
 void sev_tio_att_close(SevTioAtt *att);
 
 /*

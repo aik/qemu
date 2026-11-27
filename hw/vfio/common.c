@@ -1504,16 +1504,29 @@ int vfio_kvm_device_del_fd(int fd, Error **errp)
     return 0;
 }
 
-int vfio_tsm_bind(VFIODevice *vbasedev, int kvmfd, Error **errp)
+int vfio_tsm_set_state(VFIODevice *vbasedev, int state, Error **errp)
 {
     int rc = -ENOTSUP;
     const VFIOIOMMUClass *ops = VFIO_IOMMU_GET_CLASS(vbasedev->bcontainer);
 
-    if (ops->tsm_bind) {
-        rc = ops->tsm_bind(vbasedev, kvmfd, errp);
+    if (ops->tsm_set_state) {
+        rc = ops->tsm_set_state(vbasedev, state, errp);
     }
 
-    trace_vfio_tsm_bind(vbasedev->name, vbasedev->fd, rc, errno);
+    trace_vfio_tsm_set_state(vbasedev->name, vbasedev->fd, state, rc);
+    return rc;
+}
+
+int vfio_tsm_attestation_fd(VFIODevice *vbasedev, Error **errp)
+{
+    int rc = -ENOTSUP;
+    const VFIOIOMMUClass *ops = VFIO_IOMMU_GET_CLASS(vbasedev->bcontainer);
+
+    if (ops->tsm_attestation_fd) {
+        rc = ops->tsm_attestation_fd(vbasedev, errp);
+    }
+
+    trace_vfio_tsm_attestation_fd(vbasedev->name, vbasedev->fd, rc);
     return rc;
 }
 

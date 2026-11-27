@@ -166,7 +166,9 @@ struct VFIOIOMMUClass {
                        MemoryRegionSection *section);
     void (*release)(VFIOContainerBase *bcontainer);
 
-    int (*tsm_bind)(VFIODevice *vdev, int kvmfd, Error **errp);
+    /* @state is PCIETSMState */
+    int (*tsm_set_state)(VFIODevice *vdev, int state, Error **errp);
+    int (*tsm_attestation_fd)(VFIODevice *vdev, Error **errp);
     int (*tsm_guest_request)(VFIODevice *vdev, void *req, size_t reqlen,
                              void *rsp, size_t rsplen, int *fw_err);
     int (*tsm_remap)(VFIODevice *vdev, uint64_t addr, Error **errp);

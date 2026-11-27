@@ -3447,24 +3447,31 @@ static void vfio_pci_set_fd(Object *obj, const char *str, Error **errp)
 }
 #endif
 
-static int vfio_pci_tsm_bind(PCIDevice *pdev, int kvmfd, Error **errp)
+static int vfio_pci_tsm_set_state(PCIDevice *pdev, PCIETSMState state, Error **errp)
 {
     VFIOPCIDevice *vdev = VFIO_PCI(pdev);
     int ret;
 
-    if (kvmfd >= 0) {
+    if (state == PCIE_TSM_STATE_LOCKED) {
         vdev->tdi_config_locked = true;
         printf("+++Q+++ (%u) %s %u: START blocking MSE/BME\n", getpid(), __func__, __LINE__);
     }
 
-    ret = vfio_tsm_bind(&vdev->vbasedev, kvmfd, errp);
+    ret = vfio_tsm_set_state(&vdev->vbasedev, state, errp);
 
-    if (kvmfd < 0) {
+    if (state == PCIE_TSM_STATE_UNLOCKED) {
         vdev->tdi_config_locked = false;
         printf("+++Q+++ (%u) %s %u: Stop blocking MSE/BME\n", getpid(), __func__, __LINE__);
     }
 
     return ret;
+}
+
+static int vfio_pci_tsm_attestation_fd(PCIDevice *pdev, Error **errp)
+{
+    VFIOPCIDevice *vdev = VFIO_PCI(pdev);
+
+    return vfio_tsm_attestation_fd(&vdev->vbasedev, errp);
 }
 
 static int vfio_pci_tsm_guest_request(PCIDevice *pdev, void *req, size_t reqlen,
@@ -3619,7 +3626,8 @@ static void vfio_pci_dev_class_init(ObjectClass *klass, void *data)
                                           "x-migration-multifd-transfer",
                                           "Transfer this device state via "
                                           "multifd channels when live migrating it");
-    tsmk->tsm_bind = vfio_pci_tsm_bind;
+    tsmk->tsm_set_state = vfio_pci_tsm_set_state;
+    tsmk->tsm_attestation_fd = vfio_pci_tsm_attestation_fd;
     tsmk->tsm_guest_request = vfio_pci_tsm_guest_request;
     tsmk->tsm_remap = vfio_pci_tsm_remap;
 }

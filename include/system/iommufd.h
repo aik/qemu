@@ -91,7 +91,6 @@ struct HostIOMMUDeviceIOMMUFD {
     IOMMUFDBackend *iommufd;
     uint32_t devid;
     uint32_t ioas_id;
-    bool tdi_bound;
 };
 
 struct HostIOMMUDeviceIOMMUFDClass {
@@ -138,14 +137,17 @@ typedef struct IOMMUFDVdev {
     IOMMUFDViommu *viommu;
     uint32_t vdev_id;
     uint64_t virt_id;
+    /* ID the TSM assigned to the TDI at the last transition to LOCKED/RUN */
+    uint64_t tdi_id;
 } IOMMUFDVdev;
 
 struct IOMMUFDVdev *iommufd_backend_alloc_vdev(HostIOMMUDeviceIOMMUFD *idev,
                                                IOMMUFDViommu *viommu,
                                                uint64_t virt_id);
-int iommufd_backend_tsm_bind(struct IOMMUFDVdev *vdev, int kvmfd);
+int iommufd_backend_tsm_set_state(struct IOMMUFDVdev *vdev, uint32_t state);
+int iommufd_backend_tsm_attestation_fd(struct IOMMUFDVdev *vdev);
 int iommufd_backend_tsm_guest_request(struct IOMMUFDVdev *vdev,
                                       void *req, size_t reqlen,
                                       void *rsp, size_t rsplen,
-                                      int *fw_err);
+                                      uint64_t *fw_err);
 #endif
