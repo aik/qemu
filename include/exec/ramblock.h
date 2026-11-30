@@ -43,6 +43,8 @@ struct RAMBlock {
     int fd;
     uint64_t fd_offset;
     int guest_memfd;
+    /* Offset of this block in the guest_memfd, non-zero for device memory */
+    uint64_t guest_memfd_offset;
     size_t page_size;
     /* dirty bitmap used during migration */
     unsigned long *bmap;

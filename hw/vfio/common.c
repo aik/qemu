@@ -1670,6 +1670,10 @@ void vfio_detach_device(VFIODevice *vbasedev)
     if (!vbasedev->bcontainer) {
         return;
     }
+    if (vbasedev->mmio_gmem_fd > 0) {
+        close(vbasedev->mmio_gmem_fd);
+        vbasedev->mmio_gmem_fd = 0;
+    }
     object_unref(vbasedev->hiod);
     VFIO_IOMMU_GET_CLASS(vbasedev->bcontainer)->detach_device(vbasedev);
 }

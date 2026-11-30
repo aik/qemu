@@ -134,3 +134,8 @@ int kvm_create_guest_memfd(uint64_t size, uint64_t flags, int order, Error **err
 {
     return -ENOSYS;
 }
+
+int kvm_create_guest_memfd_device(uint64_t size, int resource_fd, Error **errp)
+{
+    return -ENOSYS;
+}

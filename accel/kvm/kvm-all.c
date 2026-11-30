@@ -1447,7 +1447,7 @@ static int gmem_set_shareability(hwaddr start, uint64_t size, bool shareable)
 
         rb = mrs.mr->ram_block;
         gmem_start = mrs.offset_within_region;
-        convert.offset = gmem_start;
+        convert.offset = rb->guest_memfd_offset + gmem_start;
         convert.size = (gmem_start + size > mrs.mr->size) ? mrs.mr->size - gmem_start : size;
         convert.attributes = shareable ? 0 : KVM_MEMORY_ATTRIBUTE_PRIVATE;
 
@@ -1621,7 +1621,8 @@ static void kvm_set_phys_mem(KVMMemoryListener *kml,
         mem->ram = ram;
         mem->flags = kvm_mem_flags(mr);
         mem->guest_memfd = mr->ram_block->guest_memfd;
-        mem->guest_memfd_offset = (uint8_t*)ram - mr->ram_block->host;
+        mem->guest_memfd_offset = mr->ram_block->guest_memfd_offset +
+                                  ((uint8_t *)ram - mr->ram_block->host);
 
         kvm_slot_init_dirty_bitmap(mem);
         err = kvm_set_user_memory_region(kml, mem, true);
@@ -4636,6 +4637,36 @@ int kvm_create_guest_memfd(uint64_t size, uint64_t flags, int order, Error **err
     fd = kvm_vm_ioctl(kvm_state, KVM_CREATE_GUEST_MEMFD, &guest_memfd);
     if (fd < 0) {
         error_setg_errno(errp, errno, "Error creating KVM guest_memfd");
+        return -1;
+    }
+
+    return fd;
+}
+
+/*
+ * Create a guest_memfd of device memory (PFN mode, initially shared) provided by
+ * @resource_fd, such as a VFIO device file supplying MMIO BARs. The offsets in such
+ * guest_memfd are defined by the resource provider.
+ */
+int kvm_create_guest_memfd_device(uint64_t size, int resource_fd, Error **errp)
+{
+    int fd;
+    struct kvm_create_guest_memfd guest_memfd = {
+        .size = size,
+        .flags = GUEST_MEMFD_FLAG_USE_RESOURCE | GUEST_MEMFD_FLAG_PFN_MODE |
+                 GUEST_MEMFD_FLAG_INIT_SHARED,
+        .resource_fd = resource_fd,
+    };
+
+    if (!kvm_guest_memfd_supported) {
+        error_setg(errp, "KVM does not support guest_memfd");
+        return -1;
+    }
+
+    fd = kvm_vm_ioctl(kvm_state, KVM_CREATE_GUEST_MEMFD, &guest_memfd);
+    if (fd < 0) {
+        error_setg_errno(errp, -fd, "Error creating KVM guest_memfd from resource %d",
+                         resource_fd);
         return -1;
     }
 

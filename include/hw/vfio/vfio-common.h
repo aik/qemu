@@ -154,6 +154,8 @@ typedef struct VFIODevice {
     bool no_mmap;
     bool ram_block_discard_allowed;
     bool tee_io;
+    /* guest_memfd supplying MMIO BARs via this device, 0 if none */
+    int mmio_gmem_fd;
     OnOffAuto enable_migration;
     OnOffAuto migration_multifd_transfer;
     bool migration_events;

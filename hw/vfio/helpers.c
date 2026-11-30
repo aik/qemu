@@ -31,6 +31,10 @@
 #include "qemu/units.h"
 #include "monitor/monitor.h"
 #include "exec/ramblock.h"
+#include "system/kvm.h"
+
+/* Region offsets are index << 40 in the VFIO PCI device file, BARs are 0..5 */
+#define VFIO_PCI_GMEM_SIZE (6ULL << 40)
 
 /*
  * Common VFIO interrupt disable
@@ -461,29 +465,36 @@ int vfio_region_mmap(VFIORegion *region)
                                region->mmaps[i].size - 1);
 
         if (region->vbasedev->tee_io) {
-            struct {
-                struct vfio_device_feature f;
-                struct vfio_device_feature_dma_buf b;
-                struct vfio_region_dma_range r;
-            } feat = {
-                .f.argsz = sizeof(feat),
-                .f.flags = VFIO_DEVICE_FEATURE_DMA_BUF | VFIO_DEVICE_FEATURE_GET,
-                .b.open_flags = 0,
-                .b.nr_ranges = 1,
-                .b.region_index = region->nr,
-                .r.offset = region->mmaps[i].offset,
-                .r.length = region->mmaps[i].size,
-            };
+            VFIODevice *vbasedev = region->vbasedev;
+            Error *err = NULL;
+            RAMBlock *rb = region->mmaps[i].mem.ram_block;
+            int fd;
 
-            int ret1 = ioctl(region->vbasedev->fd, VFIO_DEVICE_FEATURE, &feat);
-            if (ret1 < 0) {
-                warn_report("%s: Failed to GET VFIO DMABUF %d errno=%d: bar#%d @0x%llx len=0x%llx",
-                            region->vbasedev->name, ret1, errno,
-                            feat.b.region_index, feat.r.offset, feat.r.length);
-                exit(-200);
-            } else {
-                region->mmaps[i].mem.ram_block->guest_memfd = ret1;
+            /*
+             * MMIO is exposed to KVM via guest_memfd with the VFIO device file
+             * as the resource provider. The offset in the guest_memfd is the
+             * offset in the VFIO device file region namespace. A device can
+             * be attached to one guest_memfd only so it is shared by all BARs.
+             */
+            if (vbasedev->mmio_gmem_fd <= 0) {
+                vbasedev->mmio_gmem_fd = kvm_create_guest_memfd_device(
+                    VFIO_PCI_GMEM_SIZE, vbasedev->fd, &err);
+                if (vbasedev->mmio_gmem_fd < 0) {
+                    error_reportf_err(err, "%s: bar#%d: ", vbasedev->name,
+                                      region->nr);
+                    vbasedev->mmio_gmem_fd = 0;
+                    exit(-200);
+                }
             }
+
+            fd = dup(vbasedev->mmio_gmem_fd);
+            if (fd < 0) {
+                error_report("%s: failed to dup guest_memfd: %s",
+                             vbasedev->name, strerror(errno));
+                exit(-200);
+            }
+            rb->guest_memfd = fd;
+            rb->guest_memfd_offset = region->fd_offset + region->mmaps[i].offset;
         }
     }
 
