@@ -2290,6 +2290,7 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
     struct snp_guest_msg_hdr {
 #define MAX_AUTHTAG_LEN         32
 #define TIO_MSG_TDI_INFO_REQ    0x13
+#define TIO_MSG_MMIO_VALIDATE_REQ 0x15
 #define TIO_MSG_SDTE_WRITE_REQ  0x19
         uint8_t authtag[MAX_AUTHTAG_LEN];
         uint64_t msg_seqno;
@@ -2305,6 +2306,7 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
         uint8_t rsvd3[35];
     } QEMU_PACKED *rqh = req, *rsh = rsp;
     bool sdte_msg = (rqh->msg_type == TIO_MSG_SDTE_WRITE_REQ);
+    bool mmio_validate_msg = (rqh->msg_type == TIO_MSG_MMIO_VALIDATE_REQ);
 
 /* Use BE for what it is good for - binary dump of 8 bytes */
 #define DUMPHEX8(h) cpu_to_be64(*(uint64_t *)(h))
@@ -2317,6 +2319,29 @@ static int kvm_handle_vmgexit_tio_req(SevCommonState *sev_common, struct kvm_use
         goto unmap_exit;
     }
     printf("+++Q+++ (%u) %s %u\n", getpid(), __func__, __LINE__);
+
+    if (mmio_validate_msg) {
+        /*
+         * The MMIO range is guest_memfd backed, KVM does not track its
+         * private/shared state anymore, set it before the PSP validates it.
+         * KVM sets FLAG_MMIO_VALIDATE for private ranges only.
+         */
+        bool to_private = !!(ex->tio_req.flags &
+                             KVM_USER_VMGEXIT_TIO_REQ_FLAG_MMIO_VALIDATE);
+        uint64_t size = (uint64_t)ex->tio_req.mmio_npages << 12;
+
+        if (to_private) {
+            ret = kvm_set_memory_attributes_private(ex->tio_req.gpa, size);
+        } else {
+            ret = kvm_set_memory_attributes_shared(ex->tio_req.gpa, size);
+        }
+        if (ret) {
+            error_report("TIO: Failed to mark MMIO 0x%" PRIx64 "+0x%" PRIx64 " as %s, ret=%d",
+                         (uint64_t)ex->tio_req.gpa, size,
+                         to_private ? "private" : "shared", ret);
+            goto unmap_exit;
+        }
+    }
 
     if (sdte_msg) {
         if (ex->tio_req.flags & KVM_USER_VMGEXIT_TIO_REQ_FLAG_SDTE_VALIDATE) {
