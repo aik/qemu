@@ -616,9 +616,9 @@ static int kvm_mem_flags(MemoryRegion *mr)
         assert(kvm_guest_memfd_supported);
 
         if (mr->ram_device) {
-            printf("+++Q+++ (%u) %s %u: VFIO DMABUF %s\n", getpid(), __func__, __LINE__, mr->name);
-            flags |= KVM_MEM_VFIO_DMABUF;
-        } else {
+//            printf("+++Q+++ (%u) %s %u: VFIO DMABUF %s\n", getpid(), __func__, __LINE__, mr->name);
+//            flags |= KVM_MEM_VFIO_DMABUF;
+//        } else {
             flags |= KVM_MEM_GUEST_MEMFD;
         }
     }
@@ -4626,7 +4626,7 @@ int kvm_create_guest_memfd(uint64_t size, uint64_t flags, int order, Error **err
     struct kvm_create_guest_memfd guest_memfd = {
         .size = size,
         .flags = flags,
-        .page_order = order
+    //    .page_order = order
     };
 
     if (!kvm_guest_memfd_supported) {
