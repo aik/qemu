@@ -1804,6 +1804,92 @@ static void vfio_bar_register(VFIOPCIDevice *vdev, int nr)
     pci_register_bar(&vdev->pdev, nr, bar->type, bar->mr);
 }
 
+static void vfio_bars_unmap(VFIOPCIDevice *vdev)
+{
+    int i;
+
+    for (i = 0; i < PCI_ROM_SLOT; i++) {
+        if (vdev->bars[i].region.size) {
+            vfio_region_unmap(&vdev->bars[i].region);
+        }
+    }
+}
+
+static void vfio_bars_mmap(VFIOPCIDevice *vdev)
+{
+    int i;
+
+    for (i = 0; i < PCI_ROM_SLOT; i++) {
+        if (vdev->bars[i].region.size && vfio_region_mmap(&vdev->bars[i].region)) {
+            error_report("Failed to mmap %s BAR %d. Performance may be slow",
+                         vdev->vbasedev.name, i);
+        }
+    }
+}
+
+/*
+ * MMIO BARs of a TEE-IO device are exposed to KVM via guest_memfd with the VFIO
+ * device file as the memory provider. Constraints of the provider:
+ * - it can be attached only when the device has no VFIO BAR mmaps, so the plain
+ *   mmaps made at realize time have to go first;
+ * - it needs the IOMMUFD vDEVICE of the device, which can be created only when
+ *   the guest has assigned the final BDF, i.e. on the first move of the TDI out
+ *   of UNLOCKED (see iommufd_tsm_set_state()).
+ * Before that BARs are normal VFIO mmaps without guest_memfd, after that they
+ * are mmaps of the guest_memfd using the same VFIO region offsets.
+ *
+ * Called by iommufd_tsm_set_state() as: prepare -> alloc vDEVICE -> enable.
+ * and on unlock: disable (before the vDEVICE is freed).
+ */
+
+/* Offsets in the VFIO PCI device file are (region index << 40), BARs are 0..5 */
+#define VFIO_PCI_GMEM_SIZE (6ULL << 40)
+
+void vfio_pci_mmio_gmem_prepare(VFIOPCIDevice *vdev)
+{
+    vfio_bars_unmap(vdev);
+}
+
+/* Undo vfio_pci_mmio_gmem_prepare() when the provider cannot be used */
+void vfio_pci_mmio_gmem_restore(VFIOPCIDevice *vdev)
+{
+    vfio_bars_mmap(vdev);
+}
+
+int vfio_pci_mmio_gmem_enable(VFIOPCIDevice *vdev, Error **errp)
+{
+    VFIODevice *vbasedev = &vdev->vbasedev;
+    int fd;
+
+    assert(vbasedev->mmio_gmem_fd <= 0);
+
+    fd = kvm_create_guest_memfd_device(VFIO_PCI_GMEM_SIZE, vbasedev->fd, errp);
+    if (fd < 0) {
+        /* Restore the plain mappings, the device just does not get private MMIO */
+        vfio_bars_mmap(vdev);
+        return -EINVAL;
+    }
+
+    vbasedev->mmio_gmem_fd = fd;
+    vfio_bars_mmap(vdev);
+    return 0;
+}
+
+void vfio_pci_mmio_gmem_disable(VFIOPCIDevice *vdev)
+{
+    VFIODevice *vbasedev = &vdev->vbasedev;
+
+    if (vbasedev->mmio_gmem_fd <= 0) {
+        return;
+    }
+
+    /* Drops the memslots and the RAMBlock's guest_memfd references */
+    vfio_bars_unmap(vdev);
+    close(vbasedev->mmio_gmem_fd);
+    vbasedev->mmio_gmem_fd = 0;
+    vfio_bars_mmap(vdev);
+}
+
 static void vfio_bars_register(VFIOPCIDevice *vdev)
 {
     int i;

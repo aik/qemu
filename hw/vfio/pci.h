@@ -227,6 +227,10 @@ bool vfio_probe_igd_config_quirk(VFIOPCIDevice *vdev, Error **errp);
 extern const PropertyInfo qdev_prop_nv_gpudirect_clique;
 
 void vfio_pci_pre_reset(VFIOPCIDevice *vdev);
+void vfio_pci_mmio_gmem_prepare(VFIOPCIDevice *vdev);
+int vfio_pci_mmio_gmem_enable(VFIOPCIDevice *vdev, Error **errp);
+void vfio_pci_mmio_gmem_disable(VFIOPCIDevice *vdev);
+void vfio_pci_mmio_gmem_restore(VFIOPCIDevice *vdev);
 void vfio_pci_post_reset(VFIOPCIDevice *vdev);
 bool vfio_pci_host_match(PCIHostDeviceAddress *addr, const char *name);
 int vfio_pci_get_pci_hot_reset_info(VFIOPCIDevice *vdev,

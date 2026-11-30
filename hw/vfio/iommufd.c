@@ -17,6 +17,7 @@
 
 #include "hw/vfio/vfio-common.h"
 #include "qemu/error-report.h"
+#include "qemu/rcu.h"
 #include "trace.h"
 #include "qapi/error.h"
 #include "system/iommufd.h"
@@ -851,17 +852,46 @@ static int iommufd_tsm_set_state(VFIODevice *vbasedev, int state, Error **errp)
         if (state == PCIE_TSM_STATE_UNLOCKED) {
             return 0;
         }
+        /* The guest_memfd provider cannot attach while BARs are mmapped */
+        if (vfio_pci_dev && vbasedev->tee_io) {
+            vfio_pci_mmio_gmem_prepare(vfio_pci_dev);
+        }
         iommufd->vdevice = iommufd_backend_alloc_vdev(idev, iommufd->viommu,
                                                       pci_get_bdf(&vfio_pci_dev->pdev));
         if (!iommufd->vdevice) {
             error_setg(errp, "failed to allocate a vdevice");
+            if (vfio_pci_dev && vbasedev->tee_io) {
+                /* Restore the plain BAR mappings */
+                vfio_pci_mmio_gmem_restore(vfio_pci_dev);
+            }
             return -EINVAL;
+        }
+        if (vfio_pci_dev && vbasedev->tee_io) {
+            /* The provider needs the vDEVICE, attach it and remap BARs */
+            ret = vfio_pci_mmio_gmem_enable(vfio_pci_dev, errp);
+            if (ret) {
+                iommufd_backend_free_id(iommufd, iommufd->vdevice->vdev_id);
+                g_free(iommufd->vdevice);
+                iommufd->vdevice = NULL;
+                return ret;
+            }
         }
     }
 
     ret = iommufd_backend_tsm_set_state(iommufd->vdevice, tsm_state_to_tdisp[state]);
 
     if (state == PCIE_TSM_STATE_UNLOCKED) {
+        /* The vDEVICE cannot go away while the guest_memfd provider is attached */
+        if (vfio_pci_dev && vbasedev->tee_io) {
+            vfio_pci_mmio_gmem_disable(vfio_pci_dev);
+            /*
+             * The RAMBlocks/guest_memfds of the BARs are released from RCU
+             * callbacks, the kernel drops the provider's reference to the
+             * vDEVICE only after that and IOMMU_DESTROY fails with EBUSY
+             * until then.
+             */
+            drain_call_rcu();
+        }
         iommufd_backend_free_id(iommufd, iommufd->vdevice->vdev_id);
         g_free(iommufd->vdevice);
         iommufd->vdevice = NULL;

@@ -4644,8 +4644,9 @@ int kvm_create_guest_memfd(uint64_t size, uint64_t flags, int order, Error **err
 }
 
 /*
- * Create a guest_memfd of device memory (PFN mode, initially shared) provided by
- * @resource_fd, such as a VFIO device file supplying MMIO BARs. The offsets in such
+ * Create a guest_memfd of device memory (PFN mode, initially shared, mmap-able
+ * for host access to shared memory) provided by @resource_fd, such as a VFIO
+ * device file supplying MMIO BARs. The offsets in such
  * guest_memfd are defined by the resource provider.
  */
 int kvm_create_guest_memfd_device(uint64_t size, int resource_fd, Error **errp)
@@ -4654,7 +4655,7 @@ int kvm_create_guest_memfd_device(uint64_t size, int resource_fd, Error **errp)
     struct kvm_create_guest_memfd guest_memfd = {
         .size = size,
         .flags = GUEST_MEMFD_FLAG_USE_RESOURCE | GUEST_MEMFD_FLAG_PFN_MODE |
-                 GUEST_MEMFD_FLAG_INIT_SHARED,
+                 GUEST_MEMFD_FLAG_INIT_SHARED | GUEST_MEMFD_FLAG_MMAP,
         .resource_fd = resource_fd,
     };
 

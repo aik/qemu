@@ -33,9 +33,6 @@
 #include "exec/ramblock.h"
 #include "system/kvm.h"
 
-/* Region offsets are index << 40 in the VFIO PCI device file, BARs are 0..5 */
-#define VFIO_PCI_GMEM_SIZE (6ULL << 40)
-
 /*
  * Common VFIO interrupt disable
  */
@@ -439,8 +436,14 @@ int vfio_region_mmap(VFIORegion *region)
         munmap(map_align + region->mmaps[i].size,
                align - (map_align - map_base));
 
+        /*
+         * When the device supplies MMIO via guest_memfd, map that instead of
+         * the VFIO device file: both use the same VFIO region offsets.
+         */
         region->mmaps[i].mmap = mmap(map_align, region->mmaps[i].size, prot,
                                      MAP_SHARED | MAP_FIXED,
+                                     region->vbasedev->mmio_gmem_fd > 0 ?
+                                     region->vbasedev->mmio_gmem_fd :
                                      region->vbasedev->fd,
                                      region->fd_offset +
                                      region->mmaps[i].offset);
@@ -456,6 +459,13 @@ int vfio_region_mmap(VFIORegion *region)
                                           name, region->mmaps[i].size,
                                           region->mmaps[i].mmap);
         g_free(name);
+        /*
+         * The KVM memslot is created when the memory topology is committed and
+         * it takes the guest_memfd from the RAMBlock, so the RAMBlock must get
+         * its guest_memfd before that: keep add_subregion() and the guest_memfd
+         * assignment in one transaction.
+         */
+        memory_region_transaction_begin();
         memory_region_add_subregion(region->mem, region->mmaps[i].offset,
                                     &region->mmaps[i].mem);
 
@@ -464,38 +474,23 @@ int vfio_region_mmap(VFIORegion *region)
                                region->mmaps[i].offset +
                                region->mmaps[i].size - 1);
 
-        if (region->vbasedev->tee_io) {
+        if (region->vbasedev->mmio_gmem_fd > 0) {
             VFIODevice *vbasedev = region->vbasedev;
-            Error *err = NULL;
             RAMBlock *rb = region->mmaps[i].mem.ram_block;
-            int fd;
+            int fd = dup(vbasedev->mmio_gmem_fd);
 
-            /*
-             * MMIO is exposed to KVM via guest_memfd with the VFIO device file
-             * as the resource provider. The offset in the guest_memfd is the
-             * offset in the VFIO device file region namespace. A device can
-             * be attached to one guest_memfd only so it is shared by all BARs.
-             */
-            if (vbasedev->mmio_gmem_fd <= 0) {
-                vbasedev->mmio_gmem_fd = kvm_create_guest_memfd_device(
-                    VFIO_PCI_GMEM_SIZE, vbasedev->fd, &err);
-                if (vbasedev->mmio_gmem_fd < 0) {
-                    error_reportf_err(err, "%s: bar#%d: ", vbasedev->name,
-                                      region->nr);
-                    vbasedev->mmio_gmem_fd = 0;
-                    exit(-200);
-                }
-            }
-
-            fd = dup(vbasedev->mmio_gmem_fd);
             if (fd < 0) {
                 error_report("%s: failed to dup guest_memfd: %s",
                              vbasedev->name, strerror(errno));
-                exit(-200);
+                ret = -errno;
+                vfio_subregion_unmap(region, i);
+                memory_region_transaction_commit();
+                goto no_mmap;
             }
             rb->guest_memfd = fd;
             rb->guest_memfd_offset = region->fd_offset + region->mmaps[i].offset;
         }
+        memory_region_transaction_commit();
     }
 
     return 0;
