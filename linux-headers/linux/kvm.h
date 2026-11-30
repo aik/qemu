@@ -182,7 +182,7 @@ struct kvm_user_vmgexit {
 			__u64 fw_tdi_id;	/* out */
 		} tio_op;
 	};
-} __packed;
+} __attribute__((packed));
 
 #define KVM_S390_GET_SKEYS_NONE   1
 #define KVM_S390_SKEYS_MAX        1048576

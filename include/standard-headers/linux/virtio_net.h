@@ -193,13 +193,8 @@ struct virtio_net_hdr_v1 {
 
 struct virtio_net_hdr_v1_hash {
 	struct virtio_net_hdr_v1 hdr;
-    union {
-    struct {
 	uint16_t hash_value_lo;
 	uint16_t hash_value_hi;
-    };
-	uint32_t hash_value;
-    };
 #define VIRTIO_NET_HASH_REPORT_NONE            0
 #define VIRTIO_NET_HASH_REPORT_IPv4            1
 #define VIRTIO_NET_HASH_REPORT_TCPv4           2
