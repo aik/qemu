@@ -12,6 +12,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/main-loop.h"
 
 #include <linux/kvm.h>
 #include <linux/kvm_para.h>
@@ -2490,6 +2491,13 @@ int kvm_handle_vmgexit(struct kvm_run *run)
 {
     int ret;
     SevCommonState *sev_common = SEV_COMMON(MACHINE(qdev_get_machine())->cgs);
+
+    /*
+     * KVM_EXIT_VMGEXIT is handled without the BQL but the TIO handlers change the guest
+     * memory map (MMIO of a device is moved between VFIO and guest_memfd), call into
+     * VFIO/iommufd and may stop the VM, all of which need the BQL.
+     */
+    BQL_LOCK_GUARD();
 
     if (run->vmgexit.type == KVM_USER_VMGEXIT_TIO_REQ) {
         ret = kvm_handle_vmgexit_tio_req(sev_common, &run->vmgexit);
