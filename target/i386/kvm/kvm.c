@@ -6123,6 +6123,25 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
     case KVM_EXIT_HYPERCALL:
         ret = kvm_handle_hypercall(run);
         break;
+    case KVM_EXIT_SYSTEM_EVENT:
+        if (run->system_event.type == KVM_SYSTEM_EVENT_SEV_TERM) {
+            /*
+             * data[0] is the GHCB MSR for the MSR protocol termination, the
+             * reason set is in bits 15:12 and the reason code in bits 23:16
+             * (GHCB spec); a GHCB based request gives the GHCB GPA instead.
+             */
+            uint64_t val = run->system_event.ndata ? run->system_event.data[0] : 0;
+
+            error_report("SEV guest requested termination: data=0x%" PRIx64
+                         " (MSR protocol: reason set %u, reason code %u)",
+                         val, (unsigned)((val >> 12) & 0xf),
+                         (unsigned)((val >> 16) & 0xff));
+        } else {
+            fprintf(stderr, "KVM: unknown system event type %u\n",
+                    run->system_event.type);
+        }
+        ret = -1;
+        break;
     default:
         fprintf(stderr, "KVM: unknown exit reason %d\n", run->exit_reason);
         ret = -1;
